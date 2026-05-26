@@ -23,15 +23,6 @@ HeaterService::HeaterService(int pin, int prechargePin1, int prechargePin2, int 
     }
 }
 
-static const char* stateToString(CircuitState s)
-{
-    if (s == OFF_FULL) return "OFF_FULL";
-    if (s == OFF_MAIN_ON_PRECHARGE) return "OFF_MAIN_ON_PRECHARGE";
-    if (s == ON_MAIN_AND_PRECHARGE) return "ON_MAIN_AND_PRECHARGE";
-    if (s == ON_MAIN) return "ON_MAIN";
-    return "UNKNOWN";
-}
-
 void HeaterService::setTargetValue(uint8_t value)
 {
     _lastMessageTime = millis();
@@ -46,14 +37,6 @@ void HeaterService::setTargetValue(uint8_t value)
         unsigned long priority = map(value, INTERVAL_VALUE_MID, INTERVAL_VALUE_HIGH, 0, 100);
         _nextTarget = { ON_MAIN, priority };
     }
-
-    Serial.print("HeaterService: setTargetValue(" );
-    Serial.print(value);
-    Serial.print(") -> ");
-    Serial.print(stateToString(_nextTarget.state));
-    Serial.print(" (priority=");
-    Serial.print(_nextTarget.priority);
-    Serial.println(")");
 }
 
 CircuitState HeaterService::determineCircuitChange()
@@ -115,30 +98,18 @@ void HeaterService::update()
     unsigned long now = millis();
     bool overrideActive = isOverrideActive();
 
-    Serial.print("HeaterService.update: current=");
-    Serial.print(stateToString(_currentState));
-    Serial.print(" next=");
-    Serial.print(stateToString(_nextTarget.state));
-    Serial.print(" override=");
-    Serial.print(overrideActive ? "ON" : "OFF");
-    Serial.print(" lastMsgAge=");
-    Serial.print(now - _lastMessageTime);
-    Serial.println();
-
     // Override pin keeps the heater on when no new messages are received.
     if (overrideActive && (now - _lastMessageTime) > NO_MESSAGE_TIMEOUT_MS)
     {
-        Serial.println("HeaterService: override active, forcing heater ON");
         _nextTarget = { ON_MAIN, UINT8_MAX };
         _lastMessageTime = now;
     }
 
     if (shouldEmergencyStop())
     {
-        Serial.println("HeaterService: no message timeout, emergency off");
         transitionToTarget(OFF_FULL);
         return;
-    } 
+    }
     else if (isOverrideActive() && _lastMessageTime - millis() > NO_MESSAGE_TIMEOUT_MS)
     {
         transitionToTarget(ON_MAIN);
@@ -146,8 +117,6 @@ void HeaterService::update()
     }
 
     CircuitState immediateTarget = determineCircuitChange();
-    Serial.print("HeaterService: determined target -> ");
-    Serial.println(stateToString(immediateTarget));
     transitionToTarget(immediateTarget);
 }
 

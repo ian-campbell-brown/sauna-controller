@@ -17,17 +17,15 @@ const uint8_t MESSAGE_LENGTH = 3;
 class MessageReader
 {
     public:
-        MessageReader(HeaterService& heaterService, DimmerLightService& insideService, DimmerLightService& outsideService);
+        MessageReader(Stream& io, HeaterService& heaterService, DimmerLightService& insideService, DimmerLightService& outsideService);
 
         void readNextMessage();
 
         void update();
     private:
         void processMessage();
-        
-        int _insideLightPin;
-        int _outsideLightPin;
-        int _heaterPin;
+
+        Stream& _io;
         char _lastReceivedChar;
         unsigned long _lastCharTime;
         String _currentMessage;

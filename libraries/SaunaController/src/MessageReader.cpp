@@ -2,20 +2,21 @@
 #include "SaunaMessages.h"
 #include "MessageReader.h"
 
-MessageReader::MessageReader(HeaterService& heaterService, DimmerLightService& insideService, DimmerLightService& outsideService)
-    : _insideService(insideService),
+MessageReader::MessageReader(Stream& io, HeaterService& heaterService, DimmerLightService& insideService, DimmerLightService& outsideService)
+    : _io(io),
+      _lastCharTime(0),
+      _insideService(insideService),
       _outsideService(outsideService),
-      _heaterService(heaterService),
-      _lastCharTime(0)
+      _heaterService(heaterService)
 {
     _currentMessage = "";
 }
-        
+
 void MessageReader::readNextMessage()
 {
-    if (Serial.available() > 0) 
+    if (_io.available() > 0)
     {
-        _lastReceivedChar = Serial.read();
+        _lastReceivedChar = _io.read();
         _lastCharTime = millis();
 
         switch (_lastReceivedChar)
@@ -50,8 +51,9 @@ void MessageReader::processMessage()
     }
 
     char type = _currentMessage.charAt(0);
-    String hexPart = _currentMessage.substring(1, MESSAGE_LENGTH);
-    int value = (int)strtol(hexPart.c_str(), nullptr, 16);
+    String payload = _currentMessage.substring(1, MESSAGE_LENGTH);
+    int base = (type == HEATER_MESSAGE) ? 16 : 10;
+    int value = (int)strtol(payload.c_str(), nullptr, base);
 
     switch (type)
     {

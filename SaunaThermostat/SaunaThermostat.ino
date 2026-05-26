@@ -835,6 +835,9 @@ void updateDisplay(float tempC, float setpointC, uint8_t priority, bool emergenc
             s_forceFullTempRedraw = true;
             s_tempLayoutReady = false;
             s_forceCornerRedraw = true;
+            // Reset the inside/outside selector so the next adjustment session
+            // always starts on the inside light.
+            adjustOutsideLights = false;
         }
         prevDisplayMode = inLightAdjustmentMode;
     }
