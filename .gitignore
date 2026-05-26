@@ -1,0 +1,24 @@
+# Arduino IDE / sketches
+build/
+*.elf
+*.hex
+*.bin
+*.eep
+
+# vendor libraries (managed via Arduino IDE library manager)
+libraries/*
+# ...except SaunaController, which is our own library
+!libraries/SaunaController/
+# don't include the archived inner .git of SaunaController
+libraries/SaunaController/.git_archived/
+
+# OS / editor cruft
+.DS_Store
+Thumbs.db
+.vscode/
+*.swp
+*.swo
+*~
+
+# Claude Code working files
+.claude/
