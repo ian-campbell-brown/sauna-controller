@@ -7,6 +7,8 @@
 // Message definitions (must match the control unit)
 // --------------------------------------------------
 const char HEATER_MESSAGE    = 'H';
+const char TIMER_MESSAGE     = 'T';
+const char STATUS_MESSAGE    = 'S';
 const char MESSAGE_SEPARATOR = '|';
 
 // --------------------------------------------------
@@ -16,8 +18,8 @@ const int TEMP_PIN = 13;      // DS18B20 data pin for primary thermometer
 const int TEMP_POWER_PIN = 12; // DS18B20 power pin (kept HIGH)
 const int SCD30_POWER_PIN = 53; // SCD30 sensor power pin (kept HIGH, always on)
 
-const int LIGHT_ENCODER_GND_PIN = 38;  // encoder ground (active low)
-const int LIGHT_ENCODER_POWER_PIN = 40; // encoder power pin (kept HIGH)
+const int LIGHT_ENCODER_GND_PIN = 36;  // encoder ground (active low)
+const int LIGHT_ENCODER_POWER_PIN = 38; // encoder power pin (kept HIGH)
 const int LIGHT_ENCODER_SW_PIN = 2;    // encoder button switch
 const int LIGHT_ENCODER_DT_PIN = 30;   // encoder data pin
 const int LIGHT_ENCODER_CLK_PIN = 19;  // encoder clock pin
@@ -37,10 +39,23 @@ DallasTemperature sensor1(&oneWire1);
 // --------------------------------------------------
 // Timing
 // --------------------------------------------------
-const unsigned long UPDATE_INTERVAL = 1000; // ms between updates
-const unsigned long LOG_INTERVAL = 5000;   // ms between log outputs
+const unsigned long UPDATE_INTERVAL        = 2000;  // ms between display updates
+const unsigned long HEATER_UPDATE_INTERVAL = 10000; // ms between heater messages
+const unsigned long LIGHT_RESEND_INTERVAL  = 15000; // ms between periodic light resends
+const unsigned long TEMP_READ_INTERVAL     = 5000;  // ms between DS18B20 conversions
+const unsigned long DS18B20_CONV_MS        = 750UL; // 12-bit conversion time
+const float         CO2_CALIBRATION_OFFSET      = 348.0f; // ppm subtracted from raw SCD30 reading
+const float         HUMIDITY_CALIBRATION_OFFSET =   5.0f; // % added to raw SCD30 reading
 unsigned long lastUpdate = 0;
-unsigned long lastLog = 0;
+unsigned long lastHeaterUpdate = 0;
+unsigned long lastLightResend = 0;
+unsigned long lastTempRequest  = 0;
+unsigned long lastStatusSend   = 0;
+const unsigned long STATUS_SEND_INTERVAL = 5000UL;
+static String        g_rxFromController = "";
+static unsigned long g_rxLastCharMs     = 0;
+static bool          g_tempRequested  = false;
+static unsigned long g_tempRequestMs  = 0;
 
 // --------------------------------------------------
 // Sensor data storage
@@ -50,6 +65,16 @@ float lastHumidity = 0.0;
 uint8_t consecutiveBadTemp = 0;
 uint8_t consecutiveBadCO2 = 0;
 uint8_t consecutiveBadHumidity = 0;
+static bool          g_scd30InitPending   = false;
+static unsigned long g_scd30InitMs        = 0;
+const  unsigned long SCD30_BOOT_MS        = 500UL;
+const  unsigned long SCD30_RETRY_INTERVAL = 30000UL;
+const  uint8_t       SCD30_BAD_READ_LIMIT = 5;
+float   currentTempC = 0.0;
+uint8_t currentPriority = 0;
+bool    currentEmergency = false;
+bool    g_heaterOn = false;
+const float HEATER_HYSTERESIS_C = 1.5f;
 
 // light dimmer control
 bool adjustOutsideLights = false;
@@ -63,27 +88,32 @@ const char OUTSIDE_LIGHT_MESSAGE = 'O';
 unsigned long lastLightAdjustmentTime = 0;  // track when light adjustments last occurred
 const unsigned long LIGHT_ADJUSTMENT_DISPLAY_DURATION = 5000;  // show light display for 5 seconds after adjustment
 
-bool adjustTimerMode = false; // false = dial adjusts setpoint, true = timer edit mode (countdown paused)
+bool adjustTimerMode = true; // true = encoder adjusts timer (default), false = encoder adjusts setpoint
 float temperatureSetpoint = 60.0; // degrees C
 float timerMinutes = 0.0;         // timer duration in minutes
 unsigned long timerRemainingMs = 0;
 unsigned long lastTimerUpdate = 0;
-bool timerActive = false;
-bool timerExpired = false;
-bool timerExpireSent = false;
-int lastTimeEncoderClkState = HIGH;
-unsigned long lastTimerEditInput = 0;  // last button/dial event while in timer edit mode
-const unsigned long TIMER_EDIT_AUTO_EXIT_MS = 5000;  // exit edit mode + start countdown after 5s idle
-const unsigned long TIMER_FLASH_PERIOD_MS = 500;     // flash cycle length
-const unsigned long TIMER_FLASH_OFF_MS = 100;        // off slice within each cycle
+bool saunaOn = false;            // heater + lights currently running
+bool delayActive = false;        // delay countdown in progress
+unsigned long saunaStartTime = 0;
+unsigned long lastAnyInputTime = 0;
+unsigned long g_startOfDaySeconds = 0;
+static bool g_screenOn = true;
 
-// change tracking for logging
-static float prevTemperatureSetpoint = -1.0;
-static int prevInsideLightLevel = -1;
-static int prevOutsideLightLevel = -1;
+const unsigned long MAX_SAUNA_ON_MS      = 150UL * 60UL * 1000UL; // 2.5h safety shutoff
+const unsigned long SCREEN_WAKE_DURATION = 5000UL;
+const unsigned long LONG_PRESS_MS        = 800UL;
+
+int lastTimeEncoderClkState = HIGH;
+unsigned long lastTimerEditInput = 0;
+const unsigned long TIMER_EDIT_AUTO_EXIT_MS = 5000;
+const unsigned long TIMER_FLASH_PERIOD_MS = 500;
+const unsigned long TIMER_FLASH_OFF_MS = 100;
 
 // light vs temperature full-screen mode
 static bool prevDisplayMode = false;  // false = tempDisplay, true = lightDisplay
+
+enum LabelAlign { LABEL_LEFT, LABEL_CENTER, LABEL_RIGHT };
 
 // Main temperature row: three fixed columns, partial updates
 static const uint8_t kTempSlots = 3;
@@ -104,7 +134,7 @@ static char s_prevTimerStr[10] = "";
 static char s_prevCo2Str[8] = "";
 static char s_prevHumStr[8] = "";
 static bool s_forceCornerRedraw = true;
-static bool s_prevTimerVisible = true;  // last drawn state of timer flash
+static bool s_prevSetVisible = true;    // last drawn state of setpoint flash
 
 
 // --------------------------------------------------
@@ -142,51 +172,26 @@ static bool g_scd30Ready = false;
 // Helper functions
 // --------------------------------------------------
 
-// I2C scanner to find devices on the bus
-void scanI2C() {
-    Serial.println("Scanning I2C bus...");
-    byte error, address;
-    int nDevices = 0;
-    for (address = 1; address < 127; address++) {
-        Wire.beginTransmission(address);
-        error = Wire.endTransmission();
-        if (error == 0) {
-            Serial.print("I2C device found at address 0x");
-            if (address < 16) Serial.print("0");
-            Serial.println(address, HEX);
-            nDevices++;
-        } else if (error == 4) {
-            Serial.print("Unknown error at address 0x");
-            if (address < 16) Serial.print("0");
-            Serial.println(address, HEX);
-        }
-    }
-    if (nDevices == 0) {
-        Serial.println("No I2C devices found");
-    } else {
-        Serial.println("Scan complete");
-    }
+void requestTemperature()
+{
+    sensor1.setWaitForConversion(false);
+    sensor1.requestTemperatures();
+    g_tempRequested = true;
+    g_tempRequestMs = millis();
 }
 
-// read temperature from DS18B20 sensor
-float readDSTemperature(DallasTemperature& sensor)
+void maybeReadTemperature()
 {
-    static float lastTempC = DEVICE_DISCONNECTED_C;
-
-    sensor.requestTemperatures();
-    float tempC = sensor.getTempCByIndex(0);
-    if (tempC == DEVICE_DISCONNECTED_C) {
-        // retry once in case the bus timing or pull-up slipped
-        delay(50);
-        sensor.requestTemperatures();
-        tempC = sensor.getTempCByIndex(0);
-        if (tempC == DEVICE_DISCONNECTED_C) {
-            return lastTempC;
-        }
+    if (!g_tempRequested) return;
+    if (millis() - g_tempRequestMs < DS18B20_CONV_MS) return;
+    float t = sensor1.getTempCByIndex(0);
+    if (t != DEVICE_DISCONNECTED_C) {
+        currentTempC = t - 4.0f;
+        consecutiveBadTemp = 0;
+    } else {
+        consecutiveBadTemp++;
     }
-
-    lastTempC = tempC;
-    return tempC;
+    g_tempRequested = false;
 }
 
 // convert raw analog reading from the dial to a setpoint in °C (40-80°C range)
@@ -196,195 +201,220 @@ float analogToSetpoint(int raw)
     return constrain(map(raw, 0, 1023, 40, 80), 40.0, 80.0);
 }
 
-// compute a priority value (0-255) based on how far the temperature is from the setpoint.
-// - if the difference is >= 10°C we request maximum priority (255)
-// - otherwise the value is scaled linearly so that 0°C -> 0, 10°C -> 255
-uint8_t computePriority(float tempC, float setpointC)
-{
-    float diff = fabs(tempC - setpointC);
-    if (diff >= 10.0)
-    {
-        return 0xFF;
-    }
-    // scale and constrain just in case
-    return (uint8_t)constrain((diff / 10.0) * 255.0, 0.0, 255.0);
-}
-
 void sendLightMessage(char target, int level)
 {
     int v = constrain(level, 0, 100);
-    char buf[6];
-    buf[0] = target;
-    buf[1] = (char)('0' + (v / 10));
-    buf[2] = (char)('0' + (v % 10));
-    buf[3] = MESSAGE_SEPARATOR;
-    buf[4] = '\0';
+    char buf[7];
+    snprintf(buf, sizeof(buf), "%c%03d%c", target, v, MESSAGE_SEPARATOR);
     Serial3.print(buf);
 }
 
 void maybeSendLightMessage()
 {
-    if (timerExpired) {
-        return; // timer expiry forces off state instead
+    unsigned long now = millis();
+    if (now - lastLightResend >= LIGHT_RESEND_INTERVAL) {
+        lastLightResend = now;
+        sendLightMessage(INSIDE_LIGHT_MESSAGE,   insideLightLevel);
+        sendLightMessage(OUTSIDE_LIGHT_MESSAGE,  outsideLightLevel);
+        lastSentInsideLightLevel  = insideLightLevel;
+        lastSentOutsideLightLevel = outsideLightLevel;
+        return;
     }
 
-    if (adjustOutsideLights) {
-        if (outsideLightLevel != lastSentOutsideLightLevel) {
-            sendLightMessage(OUTSIDE_LIGHT_MESSAGE, outsideLightLevel);
-            lastSentOutsideLightLevel = outsideLightLevel;
-        }
-    } else {
-        if (insideLightLevel != lastSentInsideLightLevel) {
-            sendLightMessage(INSIDE_LIGHT_MESSAGE, insideLightLevel);
-            lastSentInsideLightLevel = insideLightLevel;
-        }
-    }
+    if (adjustOutsideLights)
+        maybeSendLight(OUTSIDE_LIGHT_MESSAGE, outsideLightLevel,  lastSentOutsideLightLevel);
+    else
+        maybeSendLight(INSIDE_LIGHT_MESSAGE,  insideLightLevel,   lastSentInsideLightLevel);
 }
 
-void sendTimerExpiryMessages()
-{
-    sendHeaterMessage(0);
-    sendLightMessage(INSIDE_LIGHT_MESSAGE, 0);
-    sendLightMessage(OUTSIDE_LIGHT_MESSAGE, 0);
-    timerExpireSent = true;
-}
-
-void logChanges()
-{
-    Serial.print("[");
-    Serial.print(millis() / 1000);
-    Serial.print("s] Changed: Set=");
-    Serial.print(temperatureSetpoint, 1);
-    Serial.print("C InLight=");
-    Serial.print(insideLightLevel);
-    Serial.print("% OutLight=");
-    Serial.print(outsideLightLevel);
-    Serial.println("%");
-}
 
 void processLightEncoder(unsigned long now)
 {
-    // process light encoder switch toggle
     static bool lastSwitchState = HIGH;
-    bool switchState = digitalRead(LIGHT_ENCODER_SW_PIN);
-    if (lastSwitchState == HIGH && switchState == LOW) {
+    if (buttonPressed(LIGHT_ENCODER_SW_PIN, lastSwitchState)) {
         adjustOutsideLights = !adjustOutsideLights;
-        lastLightAdjustmentTime = now;  // record adjustment time
+        lastLightAdjustmentTime = now;
+        lastAnyInputTime = now;
     }
-    lastSwitchState = switchState;
 
-    // process rotary encoder rotation — fire only on the falling edge of CLK
-    // so a full detent (HIGH→LOW→HIGH) produces one event, not two.
-    int clkState = digitalRead(LIGHT_ENCODER_CLK_PIN);
-    if (lastEncoderClkState == HIGH && clkState == LOW) {
-        int step = (digitalRead(LIGHT_ENCODER_DT_PIN) == HIGH) ? 5 : -5;
-        if (adjustOutsideLights) {
-            outsideLightLevel = constrain(outsideLightLevel + step, 0, 100);
-        } else {
-            insideLightLevel = constrain(insideLightLevel + step, 0, 100);
-        }
-        lastLightAdjustmentTime = now;  // record adjustment time
-
-        if (insideLightLevel != prevInsideLightLevel || outsideLightLevel != prevOutsideLightLevel) {
-            logChanges();
-            prevInsideLightLevel = insideLightLevel;
-            prevOutsideLightLevel = outsideLightLevel;
-        }
+    int delta = readEncoderDelta(LIGHT_ENCODER_CLK_PIN, LIGHT_ENCODER_DT_PIN, lastEncoderClkState);
+    if (delta != 0) {
+        int step = delta * 5;
+        if (adjustOutsideLights) outsideLightLevel = constrain(outsideLightLevel + step, 0, 100);
+        else                      insideLightLevel  = constrain(insideLightLevel  + step, 0, 100);
+        lastLightAdjustmentTime = now;
+        lastAnyInputTime = now;
     }
-    lastEncoderClkState = clkState;
 }
 
-// Exit timer edit mode and (re)start the countdown if the user set a non-zero value.
+void turnSaunaOn(unsigned long now)
+{
+    saunaOn = true;
+    delayActive = false;
+    timerRemainingMs = 0;
+    timerMinutes = 0.0f;
+    lastTimerEditInput = 0;
+    saunaStartTime = now;
+    s_forceCornerRedraw = true;
+}
+
+void turnSaunaOff(unsigned long now)
+{
+    saunaOn = false;
+    delayActive = false;
+    timerRemainingMs = 0;
+    timerMinutes = 0.0f;
+    saunaStartTime = 0;
+    lastTimerEditInput = 0;
+    g_heaterOn = false;
+    s_forceCornerRedraw = true;
+}
+
 void exitTimerEditMode(unsigned long now)
 {
     if (!adjustTimerMode) return;
     adjustTimerMode = false;
-    timerActive = (timerRemainingMs > 0UL);
-    timerExpired = false;
-    timerExpireSent = false;
-    lastTimerUpdate = now;  // resume countdown from this instant
+    lastTimerUpdate = now;
 }
 
 void processTimeEncoder(unsigned long now)
 {
-    // Button click toggles timer edit mode. Entering edit mode pauses the
-    // countdown; leaving it (manually or via auto-exit) resumes it.
-    static bool lastTimeButtonState = HIGH;
-    bool timeButtonState = digitalRead(TIME_ENCODER_BUTTON_PIN);
-    if (lastTimeButtonState == HIGH && timeButtonState == LOW) {
-        if (adjustTimerMode) {
-            exitTimerEditMode(now);
-        } else {
-            adjustTimerMode = true;
-            lastTimerEditInput = now;
-        }
-    }
-    lastTimeButtonState = timeButtonState;
+    static bool lastButtonState = HIGH;
+    static unsigned long buttonDownTime = 0;
+    static bool longPressFired = false;
 
-    // process time encoder rotation — fire only on the falling edge of CLK
-    // so a full detent (HIGH→LOW→HIGH) produces one event, not two.
-    int timeClkState = digitalRead(TIME_ENCODER_CLK_PIN);
-    if (lastTimeEncoderClkState == HIGH && timeClkState == LOW) {
-        int dir = (digitalRead(TIME_ENCODER_DT_PIN) == HIGH) ? 1 : -1;
+    bool btnState = digitalRead(TIME_ENCODER_BUTTON_PIN);
+
+    if (lastButtonState == HIGH && btnState == LOW) {
+        buttonDownTime = now;
+        longPressFired = false;
+        lastAnyInputTime = now;
+    }
+    if (btnState == LOW && !longPressFired && (now - buttonDownTime) >= LONG_PRESS_MS) {
+        longPressFired = true;
+        if (saunaOn) turnSaunaOff(now);
+        else         turnSaunaOn(now);
+    }
+    if (lastButtonState == LOW && btnState == HIGH) {
+        if (!longPressFired) {
+            if (adjustTimerMode) { exitTimerEditMode(now); lastTimerEditInput = now; }
+            else                  { adjustTimerMode = true; }
+        }
+        buttonDownTime = 0;
+        longPressFired = false;
+    }
+    lastButtonState = btnState;
+
+    int dir = readEncoderDelta(TIME_ENCODER_CLK_PIN, TIME_ENCODER_DT_PIN, lastTimeEncoderClkState);
+    if (dir != 0) {
+        lastAnyInputTime = now;
         if (adjustTimerMode) {
-            // First adjustment from 0 jumps to 45 min as a sane default.
-            // Otherwise snap to the next/previous 30-second boundary so a
-            // value like 5:34 rounds to 6:00 (up) or 5:30 (down), not 6:04.
-            // Capped at 180 min.
             long curMs = (long)timerRemainingMs;
             long newMs;
-            if (curMs == 0L) {
-                newMs = 45L * 60000L;
-            } else if (dir > 0) {
-                newMs = ((curMs / 30000L) + 1L) * 30000L;
-            } else {
-                newMs = ((curMs - 1L) / 30000L) * 30000L;
-            }
-            if (newMs < 0L) newMs = 0L;
-            if (newMs > 180L * 60000L) newMs = 180L * 60000L;
+            if (dir > 0)  newMs = ((curMs / 30000L) + 1L) * 30000L;
+            else          newMs = ((curMs - 1L) / 30000L) * 30000L;
+            newMs = constrain(newMs, 0L, 180L * 60000L);
             timerRemainingMs = (unsigned long)newMs;
-            timerMinutes = (float)newMs / 60000.0f;
-            timerExpired = false;
-            timerExpireSent = false;
+            timerMinutes     = (float)newMs / 60000.0f;
+            delayActive      = false;   // reset arm on edit
             lastTimerEditInput = now;
         } else {
             temperatureSetpoint = constrain(temperatureSetpoint + (float)dir, 40.0, 80.0);
         }
 
-        if (temperatureSetpoint != prevTemperatureSetpoint) {
-            logChanges();
-            prevTemperatureSetpoint = temperatureSetpoint;
-        }
     }
-    lastTimeEncoderClkState = timeClkState;
 }
 
 void updateTimer(unsigned long now)
 {
-    // While in edit mode, the countdown is paused. Auto-exit (and start
-    // the countdown) after TIMER_EDIT_AUTO_EXIT_MS of no button/dial input.
-    if (adjustTimerMode) {
-        if (now - lastTimerEditInput >= TIMER_EDIT_AUTO_EXIT_MS) {
-            exitTimerEditMode(now);
-        }
+    // 2.5h safety shutoff
+    if (saunaOn && saunaStartTime > 0 && (now - saunaStartTime) >= MAX_SAUNA_ON_MS) {
+        turnSaunaOff(now);
         return;
     }
 
-    if (timerActive && !timerExpired) {
+    // Setpoint edit mode: auto-return to timer mode after idle.
+    if (!adjustTimerMode && (now - lastTimerEditInput) >= TIMER_EDIT_AUTO_EXIT_MS) {
+        adjustTimerMode = true;
+    }
+
+    // Pause countdown while user is actively editing the timer value.
+    bool recentlyEditing = adjustTimerMode && lastTimerEditInput > 0 &&
+                           (now - lastTimerEditInput) < TIMER_EDIT_AUTO_EXIT_MS;
+    if (recentlyEditing) {
+        lastTimerUpdate = now;
+        return;
+    }
+
+    // Auto-arm delay after 5s idle with a non-zero value set.
+    if (adjustTimerMode && !delayActive && !saunaOn &&
+        lastTimerEditInput > 0 && timerRemainingMs > 0 &&
+        (now - lastTimerEditInput) >= TIMER_EDIT_AUTO_EXIT_MS) {
+        delayActive = true;
+        lastTimerUpdate = now;
+    }
+
+    // Countdown — when it hits 0 the sauna turns on.
+    if (delayActive && !saunaOn && timerRemainingMs > 0) {
         if (now - lastTimerUpdate >= 1000) {
             unsigned long elapsed = now - lastTimerUpdate;
             lastTimerUpdate = now;
-            if (elapsed >= timerRemainingMs) {
-                timerRemainingMs = 0;
-            } else {
-                timerRemainingMs -= elapsed;
-            }
+            timerRemainingMs = (elapsed >= timerRemainingMs) ? 0 : timerRemainingMs - elapsed;
             if (timerRemainingMs == 0) {
-                timerActive = false;
-                timerExpired = true;
+                delayActive = false;
+                turnSaunaOn(now);
             }
         }
     }
+}
+
+void processControlUnitMessage(const String& msg) {
+    if (msg.length() < 4 || msg.charAt(0) != TIMER_MESSAGE) return;
+    int minutes = constrain((int)strtol(msg.substring(1).c_str(), nullptr, 10), 0, 180);
+    if (saunaOn) return;
+    unsigned long now = millis();
+    if (minutes == 0) {
+        delayActive = false;
+        timerRemainingMs = 0;
+    } else {
+        timerRemainingMs = (unsigned long)minutes * 60000UL;
+        timerMinutes = (float)minutes;
+        delayActive = true;
+        lastTimerUpdate = now;
+    }
+    s_forceCornerRedraw = true;
+}
+
+void readControlUnitMessages() {
+    while (Serial3.available()) {
+        char c = Serial3.read();
+        g_rxLastCharMs = millis();
+        if (c == MESSAGE_SEPARATOR) {
+            processControlUnitMessage(g_rxFromController);
+            g_rxFromController = "";
+        } else {
+            if (g_rxFromController.length() < 16) g_rxFromController += c;
+        }
+    }
+    if (g_rxFromController.length() > 0 && millis() - g_rxLastCharMs > 500)
+        g_rxFromController = "";
+}
+
+void maybeSendStatus(unsigned long now) {
+    if (now - lastStatusSend < STATUS_SEND_INTERVAL) return;
+    lastStatusSend = now;
+    uint8_t state = saunaOn ? 2 : (delayActive ? 1 : 0);
+    int tempI = constrain((int)(currentTempC + 0.5f), 0, 999);
+    int setI  = constrain((int)(temperatureSetpoint + 0.5f), 0, 999);
+    unsigned long secs = 0;
+    if (saunaOn && saunaStartTime > 0)
+        secs = constrain((millis() - saunaStartTime) / 1000UL, 0UL, 99999UL);
+    else if (delayActive)
+        secs = constrain(timerRemainingMs / 1000UL, 0UL, 99999UL);
+    char buf[18];
+    snprintf(buf, sizeof(buf), "%c%d%03d%03d%05lu%c",
+             STATUS_MESSAGE, state, tempI, setI, secs, MESSAGE_SEPARATOR);
+    Serial3.print(buf);
 }
 
 // build and transmit a heater message over the serial link.
@@ -401,18 +431,14 @@ void sendHeaterMessage(uint8_t priority)
     buf[3] = MESSAGE_SEPARATOR;
     buf[4] = '\0';
     Serial3.print(buf);
+}
 
-    // Top-right heat indicator: red 5x5 while heat is being commanded on,
-    // cleared on any off message. Repaint every "on" send so a full-screen
-    // mode wipe (light↔temp) doesn't leave the indicator missing.
-    static int8_t lastHeatIndicator = -1;  // -1=unknown, 0=off, 1=on
-    if (priority > 0) {
-        tft.fillRect(tft.width() - 5, 0, 5, 5, RED);
-        lastHeatIndicator = 1;
-    } else if (lastHeatIndicator != 0) {
-        tft.fillRect(tft.width() - 5, 0, 5, 5, BLACK);
-        lastHeatIndicator = 0;
-    }
+void drawHeatIndicator() {
+    static int8_t last = -1;
+    int8_t on = (currentPriority > 0 && !currentEmergency) ? 1 : 0;
+    if (on == last) return;
+    tft.fillRect(tft.width() - 5, 0, 5, 5, on ? RED : BLACK);
+    last = on;
 }
 
 // Helper function to clear a text region and redraw it
@@ -560,15 +586,26 @@ static void drawCornerLabels(float setpointC, float co2, float humidity)
     snprintf(setBuf, sizeof(setBuf), "%d", setI);
 
     char timerBuf[10];
-    unsigned long totalSec = timerRemainingMs / 1000UL;
-    unsigned long th = totalSec / 3600UL;
-    unsigned long tm = (totalSec % 3600UL) / 60UL;
-    unsigned long ts = totalSec % 60UL;
-    if (th > 9UL) th = 9UL;
-    if (th > 0UL) {
-        snprintf(timerBuf, sizeof(timerBuf), "%lu:%02lu:%02lu", th, tm, ts);
+    if (saunaOn) {
+        unsigned long elapsed = (millis() - saunaStartTime) / 1000UL;
+        unsigned long hh = elapsed / 3600UL;
+        unsigned long mm = (elapsed % 3600UL) / 60UL;
+        unsigned long ss = elapsed % 60UL;
+        if (hh > 0UL)
+            snprintf(timerBuf, sizeof(timerBuf), "%lu:%02lu:%02lu", hh, mm, ss);
+        else
+            snprintf(timerBuf, sizeof(timerBuf), "%02lu:%02lu", mm, ss);
     } else {
-        snprintf(timerBuf, sizeof(timerBuf), "%02lu:%02lu", tm, ts);
+        unsigned long totalSec = timerRemainingMs / 1000UL;
+        unsigned long th = totalSec / 3600UL;
+        unsigned long tm = (totalSec % 3600UL) / 60UL;
+        unsigned long ts = totalSec % 60UL;
+        if (th > 9UL) th = 9UL;
+        if (th > 0UL) {
+            snprintf(timerBuf, sizeof(timerBuf), "%lu:%02lu:%02lu", th, tm, ts);
+        } else {
+            snprintf(timerBuf, sizeof(timerBuf), "%02lu:%02lu", tm, ts);
+        }
     }
 
     char co2Buf[8];
@@ -588,20 +625,20 @@ static void drawCornerLabels(float setpointC, float co2, float humidity)
         s_prevTimerStr[0] = '\0';
         s_prevCo2Str[0] = '\0';
         s_prevHumStr[0] = '\0';
-        s_prevTimerVisible = true;
+        s_prevSetVisible = true;
         s_forceCornerRedraw = false;
     }
 
-    // Flash the timer corner while the user is editing the timer.
-    bool timerVisible = true;
-    if (adjustTimerMode) {
+    // Flash the setpoint corner while the user is editing it (!adjustTimerMode = setpoint edit mode).
+    bool setVisible = true;
+    if (!adjustTimerMode) {
         unsigned long phase = millis() % TIMER_FLASH_PERIOD_MS;
-        timerVisible = (phase >= TIMER_FLASH_OFF_MS);
+        setVisible = (phase >= TIMER_FLASH_OFF_MS);
     }
-    bool timerFlashChanged = (timerVisible != s_prevTimerVisible);
+    bool setFlashChanged = (setVisible != s_prevSetVisible);
 
-    bool setChanged = (strcmp(setBuf, s_prevSetStr) != 0);
-    bool timerChanged = (strcmp(timerBuf, s_prevTimerStr) != 0) || timerFlashChanged;
+    bool setChanged = (strcmp(setBuf, s_prevSetStr) != 0) || setFlashChanged;
+    bool timerChanged = (strcmp(timerBuf, s_prevTimerStr) != 0);
     bool co2Changed = (strcmp(co2Buf, s_prevCo2Str) != 0);
     bool humChanged = (strcmp(humBuf, s_prevHumStr) != 0);
     if (!setChanged && !timerChanged && !co2Changed && !humChanged) {
@@ -651,15 +688,13 @@ static void drawCornerLabels(float setpointC, float co2, float humidity)
         tft.getTextBounds(timerBuf, 0, topBaselineY, &tx, &ty, &tw, &thb);
         int16_t startX = (scrW - (int16_t)tw) / 2 - tx;
 
-        if (formatChanged || timerFlashChanged) {
-            // Format or visibility flipped → clear the whole timer band.
+        if (formatChanged) {
+            // Format changed → clear the whole timer band and redraw.
             tft.getTextBounds("9:59:59", 0, topBaselineY, &bx, &by, &bw, &bh);
             tft.fillRect((scrW - (int16_t)bw) / 2, by, bw, bh, BLACK);
-            if (timerVisible) {
-                tft.setCursor(startX, topBaselineY);
-                tft.print(timerBuf);
-            }
-        } else if (timerVisible) {
+            tft.setCursor(startX, topBaselineY);
+            tft.print(timerBuf);
+        } else {
             // Same length + visible: only repaint the digits that changed.
             for (size_t i = 0; i < curLen; i++) {
                 if (timerBuf[i] == s_prevTimerStr[i]) continue;
@@ -671,44 +706,23 @@ static void drawCornerLabels(float setpointC, float co2, float humidity)
         }
         strncpy(s_prevTimerStr, timerBuf, sizeof(s_prevTimerStr) - 1);
         s_prevTimerStr[sizeof(s_prevTimerStr) - 1] = '\0';
-        s_prevTimerVisible = timerVisible;
     }
 
     if (setChanged) {
-        tft.getTextBounds("999", 0, bottomBaselineY, &bx, &by, &bw, &bh);
-        tft.fillRect((scrW - (int16_t)bw) / 2, by, bw, bh, BLACK);
-
-        int16_t sx, sy;
-        uint16_t sw, sh;
-        tft.getTextBounds(setBuf, 0, bottomBaselineY, &sx, &sy, &sw, &sh);
-        tft.setCursor((scrW - (int16_t)sw) / 2 - sx, bottomBaselineY);
-        tft.print(setBuf);
-        strncpy(s_prevSetStr, setBuf, sizeof(s_prevSetStr) - 1);
-        s_prevSetStr[sizeof(s_prevSetStr) - 1] = '\0';
+        if (setFlashChanged && !setVisible) {
+            // Visibility just turned off — erase the label area.
+            int16_t sx, sy; uint16_t sw, sh;
+            tft.getTextBounds("999", 0, bottomBaselineY, &sx, &sy, &sw, &sh);
+            tft.fillRect((tft.width() - (int16_t)sw) / 2, sy, sw, sh, BLACK);
+        } else if (setVisible) {
+            drawSimpleLabel(bottomBaselineY, 0, LABEL_CENTER, setBuf, "999", s_prevSetStr, sizeof(s_prevSetStr));
+        }
+        s_prevSetVisible = setVisible;
     }
-
-    if (co2Changed) {
-        tft.getTextBounds("9999", leftX, bottomBaselineY, &bx, &by, &bw, &bh);
-        tft.fillRect(bx, by, bw, bh, BLACK);
-        tft.setCursor(leftX, bottomBaselineY);
-        tft.print(co2Buf);
-        strncpy(s_prevCo2Str, co2Buf, sizeof(s_prevCo2Str) - 1);
-        s_prevCo2Str[sizeof(s_prevCo2Str) - 1] = '\0';
-    }
-
-    if (humChanged) {
-        tft.getTextBounds("100%", 0, bottomBaselineY, &bx, &by, &bw, &bh);
-        int16_t eraseX = scrW - rightMargin - (int16_t)bw;
-        tft.fillRect(eraseX, by, bw, bh, BLACK);
-
-        int16_t hx, hy;
-        uint16_t hw, hh;
-        tft.getTextBounds(humBuf, 0, bottomBaselineY, &hx, &hy, &hw, &hh);
-        tft.setCursor(scrW - rightMargin - (int16_t)hw, bottomBaselineY);
-        tft.print(humBuf);
-        strncpy(s_prevHumStr, humBuf, sizeof(s_prevHumStr) - 1);
-        s_prevHumStr[sizeof(s_prevHumStr) - 1] = '\0';
-    }
+    if (co2Changed)
+        drawSimpleLabel(bottomBaselineY, leftX,       LABEL_LEFT,   co2Buf,  "9999", s_prevCo2Str, sizeof(s_prevCo2Str));
+    if (humChanged)
+        drawSimpleLabel(bottomBaselineY, rightMargin, LABEL_RIGHT,  humBuf,  "100%", s_prevHumStr, sizeof(s_prevHumStr));
 
     tft.setFont();
 }
@@ -794,6 +808,7 @@ void tempDisplay(float tempC, float setpointC, uint8_t priority, bool emergency,
     tft.setFont();
 
     drawCornerLabels(setpointC, co2, humidity);
+    drawHeatIndicator();
 }
 
 // Display light adjustment controls
@@ -821,10 +836,39 @@ void lightDisplay()
     tft.print(currentLevel);
 }
 
+bool shouldScreenBeOn(unsigned long now) {
+    return saunaOn || delayActive || (lastAnyInputTime > 0 && (now - lastAnyInputTime) < SCREEN_WAKE_DURATION);
+}
+
+void updateBacklight(unsigned long now) {
+    bool wantOn = shouldScreenBeOn(now);
+    if (wantOn == g_screenOn) return;
+    if (wantOn) {
+        digitalWrite(TFT_BL, HIGH);
+        g_screenOn = true;
+        // Re-init sensors after sleep
+        g_tempRequested = false;
+        lastTempRequest = 0;
+        initSensors();
+        // Force full display redraw
+        tft.fillScreen(BLACK);
+        s_forceFullTempRedraw = true;
+        s_tempLayoutReady = false;
+        s_forceCornerRedraw = true;
+    } else {
+        digitalWrite(TFT_BL, LOW);
+        g_screenOn = false;
+        g_tempRequested = false;
+    }
+}
+
 // Manages display mode switching with full screen wipes
 void updateDisplay(float tempC, float setpointC, uint8_t priority, bool emergency, float co2, float humidity)
 {
     unsigned long now = millis();
+    updateBacklight(now);
+    if (!g_screenOn) return;
+
     bool inLightAdjustmentMode = (lastLightAdjustmentTime != 0) &&
         ((now - lastLightAdjustmentTime) < LIGHT_ADJUSTMENT_DISPLAY_DURATION);
     
@@ -850,258 +894,272 @@ void updateDisplay(float tempC, float setpointC, uint8_t priority, bool emergenc
     }
 }
 
-void setup()
-{
-    // debug console on the USB port
-    Serial.begin(115200);
-    for (uint16_t i = 0; i < 200 && !Serial; i++) {
-        delay(10);
+// --------------------------------------------------
+// Shared helpers
+// --------------------------------------------------
+
+// Returns true once on the falling edge of a digital pin; updates lastState.
+bool buttonPressed(int pin, bool& lastState) {
+    bool state = digitalRead(pin);
+    bool pressed = (lastState == HIGH && state == LOW);
+    lastState = state;
+    return pressed;
+}
+
+// Returns -1, 0, or +1 based on encoder rotation; updates lastClk.
+int readEncoderDelta(int clkPin, int dtPin, int& lastClk) {
+    int clk = digitalRead(clkPin);
+    int delta = 0;
+    if (lastClk == HIGH && clk == LOW) {
+        delta = (digitalRead(dtPin) == HIGH) ? 1 : -1;
     }
+    lastClk = clk;
+    return delta;
+}
 
-    Serial.println("\n=== Sauna Thermostat Starting ===");
+// Erases the max-width bounding box for a corner label, redraws the new text,
+// and updates the prev-string buffer. Font/color must be set by caller.
+void drawSimpleLabel(int16_t baseline, int16_t margin, LabelAlign align,
+                     const char* text, const char* maxText,
+                     char* prevBuf, size_t prevBufSize) {
+    const int16_t scrW = tft.width();
+    int16_t bx, by; uint16_t bw, bh;
+    int16_t tx, ty; uint16_t tw, th;
+    tft.getTextBounds(maxText, 0, baseline, &bx, &by, &bw, &bh);
+    tft.getTextBounds(text,    0, baseline, &tx, &ty, &tw, &th);
 
-    // initialize I2C bus
-    Wire.begin();
-    Serial.println("✓ I2C bus initialized");
+    int16_t eraseX, cursorX;
+    if (align == LABEL_LEFT) {
+        eraseX  = margin + bx;
+        cursorX = margin;
+    } else if (align == LABEL_CENTER) {
+        eraseX  = (scrW - (int16_t)bw) / 2;
+        cursorX = (scrW - (int16_t)tw) / 2 - tx;
+    } else {
+        eraseX  = scrW - margin - (int16_t)bw;
+        cursorX = scrW - margin - (int16_t)tw;
+    }
+    tft.fillRect(eraseX, by, bw, bh, BLACK);
+    tft.setCursor(cursorX, baseline);
+    tft.print(text);
+    strncpy(prevBuf, text, prevBufSize - 1);
+    prevBuf[prevBufSize - 1] = '\0';
+}
 
-    // wait for SCD30 to boot (takes ~2 seconds after power on)
-    delay(2000);
+// Sends a light message only when the level has changed; updates lastSent.
+void maybeSendLight(char target, int level, int& lastSent) {
+    if (level != lastSent) {
+        sendLightMessage(target, level);
+        lastSent = level;
+    }
+}
 
-    // scan I2C bus for devices
-    scanI2C();
+// Sets a pin HIGH as a power supply output.
+void initPowerPin(int pin) {
+    pinMode(pin, OUTPUT);
+    digitalWrite(pin, HIGH);
+}
 
-    // set DS18B20 power pin HIGH
-    pinMode(TEMP_POWER_PIN, OUTPUT);
-    digitalWrite(TEMP_POWER_PIN, HIGH);
-    Serial.println("✓ DS18B20 power pin (12) set HIGH");
+// Configures a rotary encoder's power, ground, and signal pins.
+void initEncoderPins(int powerPin, int gndPin, int swPin, int dtPin, int clkPin, int& lastClk) {
+    initPowerPin(powerPin);
+    pinMode(gndPin, OUTPUT); digitalWrite(gndPin, LOW);
+    pinMode(swPin,  INPUT_PULLUP);
+    pinMode(dtPin,  INPUT_PULLUP);
+    pinMode(clkPin, INPUT_PULLUP);
+    lastClk = digitalRead(clkPin);
+}
 
-    // set SCD30 power pin HIGH (always on)
-    pinMode(SCD30_POWER_PIN, OUTPUT);
-    digitalWrite(SCD30_POWER_PIN, HIGH);
-    Serial.println("✓ SCD30 power pin (53) set HIGH");
+// --------------------------------------------------
+// Init helpers
+// --------------------------------------------------
 
-    // initialize light encoder power and ground
-    pinMode(LIGHT_ENCODER_POWER_PIN, OUTPUT);
-    digitalWrite(LIGHT_ENCODER_POWER_PIN, HIGH);
-    pinMode(LIGHT_ENCODER_GND_PIN, OUTPUT);
-    digitalWrite(LIGHT_ENCODER_GND_PIN, LOW);
-    pinMode(LIGHT_ENCODER_SW_PIN, INPUT_PULLUP);
-    pinMode(LIGHT_ENCODER_DT_PIN, INPUT_PULLUP);
-    pinMode(LIGHT_ENCODER_CLK_PIN, INPUT_PULLUP);
-    lastEncoderClkState = digitalRead(LIGHT_ENCODER_CLK_PIN);
-    Serial.println("✓ Light encoder initialized (D40 power, D38 ground)");
+void initEncoders() {
+    initEncoderPins(LIGHT_ENCODER_POWER_PIN, LIGHT_ENCODER_GND_PIN,
+                    LIGHT_ENCODER_SW_PIN, LIGHT_ENCODER_DT_PIN, LIGHT_ENCODER_CLK_PIN,
+                    lastEncoderClkState);
+    initEncoderPins(TIME_ENCODER_POWER_PIN, TIME_ENCODER_GND_PIN,
+                    TIME_ENCODER_BUTTON_PIN, TIME_ENCODER_DT_PIN, TIME_ENCODER_CLK_PIN,
+                    lastTimeEncoderClkState);
+}
 
-    // initialize time encoder power and ground
-    pinMode(TIME_ENCODER_POWER_PIN, OUTPUT);
-    digitalWrite(TIME_ENCODER_POWER_PIN, HIGH);
-    pinMode(TIME_ENCODER_GND_PIN, OUTPUT);
-    digitalWrite(TIME_ENCODER_GND_PIN, LOW);
-    pinMode(TIME_ENCODER_BUTTON_PIN, INPUT_PULLUP);
-    pinMode(TIME_ENCODER_DT_PIN, INPUT_PULLUP);
-    pinMode(TIME_ENCODER_CLK_PIN, INPUT_PULLUP);
-    lastTimeEncoderClkState = digitalRead(TIME_ENCODER_CLK_PIN);
-    Serial.println("✓ Time encoder initialized (D37 power, D35 ground)");
-
-    // initialize SPI display
+void initDisplay() {
     pinMode(TFT_BL, OUTPUT);
     digitalWrite(TFT_BL, HIGH);
     SPI.begin();
     tft.init(240, 320);
     tft.setRotation(1);
     tft.fillScreen(BLACK);
-    Serial.println("✓ TFT display initialized");
-
-    // initialize DS18B20 sensor
-    sensor1.begin();
-    Serial.print("✓ Found ");
-    Serial.print(sensor1.getDeviceCount());
-    Serial.println(" device(s) on sensor bus");
-
-    // link to the control unit; using Serial3 (TX=14, RX=15) on a Mega.
-    // Serial1 (18/19) is freed for the time encoder CLK.
-    Serial3.begin(9600);
-    Serial.println("✓ Serial3 initialized (9600 baud)");
-
-    // initialize SCD30 sensor
-    g_scd30Ready = false;
-    if (!scd30.begin()) {
-        Serial.println("✗ Failed to find SCD30 chip");
-    } else {
-        Serial.println("✓ SCD30 initialized");
-        
-        // give sensor time to initialize
-        delay(500);
-        
-        // ensure continuous measurement is started
-        if (!scd30.startContinuousMeasurement(0)) {
-            Serial.println("✗ Failed to start SCD30 measurements");
-        } else {
-            Serial.println("✓ SCD30 measurements started");
-            g_scd30Ready = true;
-        }
-        
-        // give sensor time to transition to measurement mode
-        delay(500);
-        
-        // set measurement interval to 2 seconds (minimum recommended is 2 seconds)
-        if (g_scd30Ready && !scd30.setMeasurementInterval(2)) {
-            Serial.println("⚠ Failed to set measurement interval (sensor may use default)");
-        } else if (g_scd30Ready) {
-            Serial.println("✓ Measurement interval set to 2 seconds");
-        }
-        
-        if (g_scd30Ready) {
-            Serial.print("Current measurement interval: ");
-            Serial.print(scd30.getMeasurementInterval());
-            Serial.println(" seconds");
-        }
-    }
-
-    Serial.println("=== Ready ===\n");
-    delay(500);
 
     s_forceFullTempRedraw = true;
-    s_tempLayoutReady = false;
-    s_forceCornerRedraw = true;
-    for (uint8_t i = 0; i < kTempSlots; i++) {
-        s_prevTempChars[i] = '\0';
-    }
+    s_tempLayoutReady     = false;
+    s_forceCornerRedraw   = true;
+    for (uint8_t i = 0; i < kTempSlots; i++) s_prevTempChars[i] = '\0';
     s_prevTempChars[kTempSlots] = '\0';
+}
+
+void maybeScd30Init() {
+    if (g_scd30Ready) return;
+
+    if (!g_scd30InitPending) {
+        if (millis() - g_scd30InitMs >= SCD30_RETRY_INTERVAL) {
+            g_scd30InitPending = true;
+            g_scd30InitMs      = millis();
+        }
+        return;
+    }
+
+    if (millis() - g_scd30InitMs < SCD30_BOOT_MS) return;
+
+    Wire.clearWireTimeoutFlag();
+    if (!scd30.begin() || Wire.getWireTimeoutFlag())                { goto scd30_fail; }
+    if (!scd30.startContinuousMeasurement(0) || Wire.getWireTimeoutFlag()) { goto scd30_fail; }
+    scd30.setMeasurementInterval(2);
+    g_scd30Ready       = true;
+    g_scd30InitPending = false;
+    consecutiveBadCO2      = 0;
+    consecutiveBadHumidity = 0;
+    return;
+
+scd30_fail:
+    Wire.clearWireTimeoutFlag();
+    g_scd30InitPending = false;
+    g_scd30InitMs      = millis();
+}
+
+void initSensors() {
+    initPowerPin(TEMP_POWER_PIN);
+    initPowerPin(SCD30_POWER_PIN);
+    sensor1.begin();
+
+    g_scd30Ready       = false;
+    g_scd30InitPending = true;
+    g_scd30InitMs      = millis();
+}
+
+void initLink() {
+    Serial3.begin(9600);
+}
+
+// --------------------------------------------------
+// Loop helpers
+// --------------------------------------------------
+
+void processEncoders(unsigned long now) {
+    processLightEncoder(now);
+    processTimeEncoder(now);
+}
+
+void sendCommands(unsigned long now) {
+    currentEmergency = (currentTempC > 110.0) || (currentTempC == -127.0);
+
+    if (!saunaOn || currentEmergency) {
+        g_heaterOn = false;
+    } else {
+        if (g_heaterOn) {
+            g_heaterOn = (currentTempC < temperatureSetpoint);
+        } else {
+            g_heaterOn = (currentTempC < temperatureSetpoint - HEATER_HYSTERESIS_C);
+        }
+    }
+    currentPriority = g_heaterOn ? 255 : 0;
+
+    if (now - lastHeaterUpdate >= HEATER_UPDATE_INTERVAL) {
+        lastHeaterUpdate = now;
+        sendHeaterMessage(currentPriority);
+    }
+
+    maybeSendStatus(now);
+
+    // Lights at user level when sauna is on or delay is counting down; off otherwise.
+    if (saunaOn || delayActive) {
+        maybeSendLightMessage();
+    } else {
+        if (now - lastLightResend >= LIGHT_RESEND_INTERVAL) {
+            lastLightResend = now;
+            sendLightMessage(INSIDE_LIGHT_MESSAGE,  0);
+            sendLightMessage(OUTSIDE_LIGHT_MESSAGE, 0);
+        }
+    }
+}
+
+void updateDisplayFast(unsigned long now) {
+    if (!g_screenOn) return;
+    static unsigned long lastFastTick = 0;
+    if (now - lastFastTick < 200UL) return;
+    lastFastTick = now;
+    bool inLightMode = (lastLightAdjustmentTime != 0) &&
+        ((now - lastLightAdjustmentTime) < LIGHT_ADJUSTMENT_DISPLAY_DURATION);
+    if (!inLightMode) drawCornerLabels((float)temperatureSetpoint, lastCO2, lastHumidity);
+}
+
+// --------------------------------------------------
+
+void setup()
+{
+    // Approximate time-of-day from compile time (__TIME__ = "HH:MM:SS")
+    {
+        int h = (__TIME__[0]-'0')*10 + (__TIME__[1]-'0');
+        int m = (__TIME__[3]-'0')*10 + (__TIME__[4]-'0');
+        int s = (__TIME__[6]-'0')*10 + (__TIME__[7]-'0');
+        g_startOfDaySeconds = (unsigned long)(h*3600 + m*60 + s);
+    }
+
+    // Keep screen on for 5s after boot
+    lastAnyInputTime = millis();
+
+    Wire.begin();
+    Wire.setWireTimeout(3000000UL, true); // 3s I2C timeout, auto-reset bus on hang
+    delay(2000); // SCD30 boot time
+    initEncoders();
+    initDisplay();
+    initSensors();
+    initLink();
 }
 
 void loop()
 {
     unsigned long now = millis();
 
-    processLightEncoder(now);
-    processTimeEncoder(now);
+    readControlUnitMessages();
+    processEncoders(now);
     updateTimer(now);
 
-    if (now - lastUpdate >= UPDATE_INTERVAL)
-    {
-        lastUpdate = now;
-
-        float tempC = readDSTemperature(sensor1);
-
-        // track consecutive bad temp reads
-        if (tempC == -127.0) {
-            consecutiveBadTemp++;
-        } else {
-            consecutiveBadTemp = 0;
+    if (g_screenOn) {
+        // DS18B20 non-blocking: issue request every 5s, read result after 750ms
+        if (!g_tempRequested && (now - lastTempRequest) >= TEMP_READ_INTERVAL) {
+            lastTempRequest = now;
+            requestTemperature();
         }
+        maybeReadTemperature();
 
-        float setpointC = (float)temperatureSetpoint;
+        maybeScd30Init();
 
-        // read SCD30 data (never call if init failed — can wedge I2C / reset MCU)
+        // SCD30 poll (non-blocking, reads cached data only when ready)
         if (g_scd30Ready && scd30.dataReady()) {
             if (scd30.read()) {
-                lastCO2 = scd30.CO2;
-                lastHumidity = scd30.relative_humidity;
-                consecutiveBadCO2 = 0;
+                lastCO2      = scd30.CO2 - CO2_CALIBRATION_OFFSET;
+                lastHumidity = scd30.relative_humidity + HUMIDITY_CALIBRATION_OFFSET;
+                consecutiveBadCO2      = 0;
                 consecutiveBadHumidity = 0;
             } else {
                 consecutiveBadCO2++;
                 consecutiveBadHumidity++;
+                if (consecutiveBadCO2 >= SCD30_BAD_READ_LIMIT) {
+                    g_scd30Ready       = false;
+                    g_scd30InitPending = false;
+                    g_scd30InitMs      = millis();
+                }
             }
-        }
-
-        // check for emergency conditions
-        bool emergency = (tempC > 110.0) || (tempC == -127.0);
-
-        uint8_t priority = 0;
-        if (!emergency) {
-            priority = computePriority(tempC, setpointC);
-            sendHeaterMessage(priority);
-        } else {
-            // emergency: send shutdown command (priority 0)
-            sendHeaterMessage(0);
-        }
-
-        if (timerExpired && !timerExpireSent) {
-            sendTimerExpiryMessages();
-        }
-
-        maybeSendLightMessage();
-
-        // Full display update (handles tempDisplay vs lightDisplay switching).
-        updateDisplay(tempC, setpointC, priority, emergency, lastCO2, lastHumidity);
-
-        // log every 5 seconds in single line
-        if (now - lastLog >= LOG_INTERVAL) {
-            lastLog = now;
-            
-            Serial.print("[");
-            Serial.print(now / 1000);
-            Serial.print("s] ");
-            
-            // Temp (show "-" if 2+ bad reads)
-            if (consecutiveBadTemp >= 2) {
-                Serial.print("T=- ");
-            } else {
-                Serial.print("T=");
-                Serial.print(tempC, 1);
-                Serial.print("C ");
-            }
-            
-            // CO2 (show "-" if 2+ bad reads)
-            if (consecutiveBadCO2 >= 2) {
-                Serial.print("CO2=- ");
-            } else {
-                Serial.print("CO2=");
-                Serial.print(lastCO2, 0);
-                Serial.print("ppm ");
-            }
-            
-            // Humidity (show "-" if 2+ bad reads)
-            if (consecutiveBadHumidity >= 2) {
-                Serial.print("Hum=- ");
-            } else {
-                Serial.print("Hum=");
-                Serial.print(lastHumidity, 1);
-                Serial.print("% ");
-            }
-            
-            // Setpoint
-            Serial.print("Set=");
-            Serial.print(temperatureSetpoint, 1);
-            Serial.print("C ");
-            
-            // Time remaining
-            if (timerActive && !timerExpired) {
-                Serial.print("Time=");
-                Serial.print(timerRemainingMs / 60000.0, 1);
-                Serial.print("min ");
-            } else {
-                Serial.print("Time=0.0min ");
-            }
-            
-            // Indoor light intensity
-            Serial.print("InLight=");
-            Serial.print(insideLightLevel);
-            Serial.print("% ");
-            
-            // Outdoor light intensity
-            Serial.print("OutLight=");
-            Serial.print(outsideLightLevel);
-            Serial.println("%");
         }
     }
 
-    // Fast tick (10 Hz) that only repaints the corner labels — this is where
-    // the timer flash and dial-driven values (timer/setpoint) live. The big
-    // temp digits and full-screen mode switching stay on the 1 Hz tick above
-    // so we don't saturate the Mega's slow SPI bus.
-    static unsigned long lastFastTick = 0;
-    if (now - lastFastTick >= 100UL) {
-        lastFastTick = now;
-        bool inLightAdjustmentMode = (lastLightAdjustmentTime != 0) &&
-            ((now - lastLightAdjustmentTime) < LIGHT_ADJUSTMENT_DISPLAY_DURATION);
-        // Only paint corners when the temp screen is showing (not the light overlay).
-        if (!inLightAdjustmentMode) {
-            drawCornerLabels((float)temperatureSetpoint, lastCO2, lastHumidity);
-        }
+    sendCommands(now);
+
+    if (now - lastUpdate >= UPDATE_INTERVAL) {
+        lastUpdate = now;
+        updateDisplay(currentTempC, temperatureSetpoint, currentPriority, currentEmergency, lastCO2, lastHumidity);
     }
 
-    // allow the CPU to perform background tasks;
-    // do not block with long delays so updates remain regular.
+    updateDisplayFast(now);
 }

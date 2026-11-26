@@ -22,12 +22,15 @@ class MessageReader
         void readNextMessage();
 
         void update();
+
+        unsigned long lastMessageTime() const { return _lastMessageTime; }
     private:
         void processMessage();
 
         Stream& _io;
         char _lastReceivedChar;
         unsigned long _lastCharTime;
+        unsigned long _lastMessageTime;
         String _currentMessage;
 
         DimmerLightService& _insideService;

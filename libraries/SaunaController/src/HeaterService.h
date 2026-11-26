@@ -51,7 +51,7 @@ public:
 
 private:
     const unsigned long MAX_INTERVAL_MS = 900000;
-    const unsigned long NO_MESSAGE_TIMEOUT_MS = 15000; 
+    const unsigned long NO_MESSAGE_TIMEOUT_MS = 30000;
     const unsigned long PRECHARGE_LEAD_ON_MS = 1000;
     const unsigned long PRECHARGE_POST_ON_MS = 1000;
 
